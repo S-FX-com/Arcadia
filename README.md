@@ -59,6 +59,10 @@ Local secrets go in `.dev.vars` (gitignored). Two ways to sign in locally:
 - **Real sign-in.** Put `GRAPH_CLIENT_SECRET` and `SSO_SESSION_SECRET` in `.dev.vars`. The Entra registration must list `http://localhost:8787/auth/callback` as a redirect URI.
 - **Bypass.** Put `DEV_MODE=true` in `.dev.vars`. You are signed in as `dev@localhost` with the default role for an email that has no user record. The bypass works only when the request host is `localhost`, `127.0.0.1`, or `[::1]`. If `DEV_MODE` reaches deployed vars by mistake, it still cannot open the real Worker.
 
+## Scheduling
+
+The staff calendar uses published Teams Shifts data and Eastern Time. See the [scheduling runbook](./docs/scheduling.md) for the working branch, disposable Team spike, SharePoint migration, and cutover and rollback steps.
+
 ## Tests
 
 ```sh

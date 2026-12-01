@@ -3,9 +3,10 @@
 // testable: a calendar that puts a shift on the wrong day is worse than no
 // calendar, because it looks authoritative.
 //
-// Calendar days are computed on the UTC calendar — Graph datetimes are UTC,
-// and comparing on the same calendar the data was written in is the
-// comparison a human reading a date actually means.
+// UTC-midnight Date objects are calendar labels for navigation. Eastern
+// midnight is resolved separately when comparing to Graph instants.
+
+import { calendarDate, easternDay, easternTimeLabel, graphInstant, overlaps, type Interval } from "./timezone";
 
 export type CalendarView = "week" | "month";
 
@@ -23,11 +24,9 @@ export function formatDateParam(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-/** Parses YYYY-MM-DD as a UTC midnight instant; anything else falls back to now. */
+/** Parses a real calendar date, represented as a UTC-midnight label. */
 export function parseDateParam(value: string | null | undefined, fallback: Date): Date {
-  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return fallback;
-  const parsed = new Date(`${value}T00:00:00Z`);
-  return Number.isNaN(parsed.getTime()) ? fallback : parsed;
+  return (value ? calendarDate(value) : null) ?? fallback;
 }
 
 /** Monday–Sunday, the week containing `date`. */
@@ -68,30 +67,42 @@ export function daysInRange(range: DateRange): Date[] {
   return days;
 }
 
-/** True when an ISO datetime's calendar day falls inside the range (inclusive), UTC. */
-export function isoWithinRange(iso: string | undefined, range: DateRange): boolean {
-  if (!iso) return false;
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return false;
-  const day = utcDate(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate());
-  return day.getTime() >= range.start.getTime() && day.getTime() <= range.end.getTime();
-}
-
-/** Groups items onto the calendar day their start time falls on. Undated or out-of-range items are dropped by the caller before this runs. */
-export function groupByDay<T>(items: T[], startOf: (item: T) => string | undefined): Map<string, T[]> {
-  const groups = new Map<string, T[]>();
-  for (const item of items) {
-    const iso = startOf(item);
-    if (!iso) continue;
-    const at = new Date(iso);
-    if (Number.isNaN(at.getTime())) continue;
-    const key = formatDateParam(utcDate(at.getUTCFullYear(), at.getUTCMonth(), at.getUTCDate()));
-    groups.set(key, [...(groups.get(key) ?? []), item]);
+/** Clip published records to each Eastern day they intersect. */
+export function groupPublishedByDay<T>(
+  items: readonly T[],
+  range: DateRange,
+  published: (item: T) => { startDateTime: string; endDateTime: string } | undefined
+): Map<string, Array<{ item: T; interval: Interval; allDay: boolean }>> {
+  const intervals = items.flatMap((item) => {
+    const version = published(item);
+    if (!version) return [];
+    const start = graphInstant(version.startDateTime);
+    const end = graphInstant(version.endDateTime);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+      throw new Error("Invalid published schedule interval");
+    }
+    return [{ item, start, end }];
+  }).sort((a, b) => a.start - b.start);
+  const groups = new Map<string, Array<{ item: T; interval: Interval; allDay: boolean }>>();
+  for (const day of daysInRange(range)) {
+    const key = formatDateParam(day);
+    const bounds = easternDay(key);
+    groups.set(key, intervals.filter((interval) => overlaps(interval, bounds)).map(({ item, start, end }) => ({
+      item,
+      interval: { start: Math.max(bounds.start, start), end: Math.min(bounds.end, end) },
+      allDay: start <= bounds.start && end >= bounds.end,
+    })));
   }
   return groups;
 }
 
-/** Calendar days spanned by a date range, inclusive — the count a time-off total is built from. */
+export function easternRangeLabel(interval: Interval, day: Interval): string {
+  const start = easternTimeLabel(interval.start);
+  const end = interval.end === day.end ? "midnight" : easternTimeLabel(interval.end);
+  return `${start}–${end}`;
+}
+
+/** Calendar days spanned by a filing receipt, including both date labels. */
 export function daySpan(startDate: string, endDate: string): number {
   const start = parseDateParam(startDate, new Date(NaN));
   const end = parseDateParam(endDate, new Date(NaN));
@@ -99,34 +110,8 @@ export function daySpan(startDate: string, endDate: string): number {
   return Math.max(0, Math.round((end.getTime() - start.getTime()) / 86_400_000) + 1);
 }
 
-export interface TimeOffLike {
-  requested_by: string;
-  start_date: string;
-  end_date: string;
-  status: string;
-}
-
-/** Approved days off per person — the only status that counts toward a total a human should read as real. */
-export function approvedDaysByPerson(requests: TimeOffLike[]): Map<string, number> {
-  const totals = new Map<string, number>();
-  for (const r of requests) {
-    if (r.status !== "approved") continue;
-    const email = r.requested_by.toLowerCase();
-    totals.set(email, (totals.get(email) ?? 0) + daySpan(r.start_date, r.end_date));
-  }
-  return totals;
-}
-
 /** Short, human day label — "Mon 9/1" — the grid header format. */
 export function dayLabel(date: Date): string {
   const weekday = date.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" });
   return `${weekday} ${date.getUTCMonth() + 1}/${date.getUTCDate()}`;
-}
-
-/** HH:MM from an ISO datetime, UTC — shift times render in the tenant's own clock upstream of this module if ever needed; UTC keeps the math this module owns simple and honest about what it knows. */
-export function timeLabel(iso: string | undefined): string {
-  if (!iso) return "—";
-  const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return "—";
-  return at.toISOString().slice(11, 16);
 }

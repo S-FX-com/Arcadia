@@ -4,11 +4,12 @@
 // Phase 7 rebuilds or removes this page.
 
 import type { JSX } from "preact";
-import { deleteShift, graphAvailable, listSchedulingGroups } from "../integrations/graph";
+import { deleteShift, getShift, graphAvailable, listSchedulingGroups } from "../integrations/graph";
 import { appendAudit } from "../lib/audit";
 import { notIgnoredSql } from "../lib/directory-ignore";
-import { parseWeekdays, weekdayLabels } from "../lib/shift-pattern";
-import { postShiftPatterns, scheduleTeamId } from "../schedule/post-patterns";
+import { parseWeekdays, shiftInterval, weekdayLabels } from "../lib/shift-pattern";
+import { graphInstant } from "../lib/timezone";
+import { postShiftPatterns, previewShiftPatterns, scheduleTeamId } from "../schedule/post-patterns";
 import { can, type UserRecord } from "../lib/rbac";
 import { html, Pill, rejectCrossOrigin, Shell } from "./shell";
 
@@ -62,10 +63,13 @@ export function PatternSection(props: {
   groups: GroupOption[];
 }): JSX.Element {
   const { configured, patterns, posts, people, groups } = props;
-  const nameOf = (id: string) => people.find((person) => person.aad_id === id)?.display_name ?? id;
+  const names = new Map(people.map((person) => [person.aad_id, person.display_name]));
+  const groupNames = new Map(groups.map((group) => [group.id, group.displayName]));
+  const nameOf = (id: string) => names.get(id) ?? id;
   return (
     <section id="patterns">
       <h2>Shift pattern</h2>
+      {configured ? <p><a href="/agency/schedule/patterns?preview=1">Preview enabled patterns</a></p> : null}
       {patterns.length === 0 ? (
         <p class="empty">No pattern yet. Apply one to post the next eight weeks.</p>
       ) : (
@@ -92,10 +96,10 @@ export function PatternSection(props: {
                   ) : null}
                 </td>
                 <td>
-                  {weekdayLabels(pattern.weekdays)} · {pattern.start_time}–{pattern.end_time}
+                  {weekdayLabels(pattern.weekdays)} · {pattern.start_time}–{pattern.end_time} UTC
                 </td>
                 <td>
-                  <small class="muted">{groups.find((group) => group.id === pattern.scheduling_group_id)?.displayName ?? pattern.scheduling_group_id}</small>
+                  <small class="muted">{groupNames.get(pattern.scheduling_group_id) ?? pattern.scheduling_group_id}</small>
                 </td>
                 <td>{pattern.enabled ? `on, by ${pattern.enabled_by}` : `stopped by ${pattern.stopped_by ?? "—"}`}</td>
                 <td>
@@ -141,7 +145,8 @@ export function PatternSection(props: {
           ))}
         </p>
         <p>
-          <input type="time" name="start" required /> to <input type="time" name="end" required />{" "}
+          <label>Start (UTC) <input type="time" name="start" required /></label>{" "}
+          <label>End (UTC) <input type="time" name="end" required /></label>{" "}
           <input type="text" name="label" placeholder="label" />{" "}
           <button type="submit" class="primary" disabled={!configured}>
             Apply
@@ -169,7 +174,7 @@ export function PatternSection(props: {
                 <tr>
                   <td>{post.shift_date}</td>
                   <td>
-                    <small class="muted">{post.deleted_at ? `deleted ${post.deleted_at}` : (post.graph_shift_id ?? "—")}</small>
+                    <small class="muted">{post.deleted_at ? `deleted ${post.deleted_at}` : (post.graph_shift_id ?? "Publication unconfirmed")}</small>
                   </td>
                   <td>
                     {!post.deleted_at && post.graph_shift_id ? (
@@ -200,6 +205,7 @@ function PatternsPage(props: {
   people: PersonOption[];
   groups: GroupOption[];
   notice?: string;
+  preview?: Awaited<ReturnType<typeof previewShiftPatterns>>;
 }): JSX.Element {
   const { user, configured, graphOk, patterns, posts, people, groups, notice } = props;
   return (
@@ -224,8 +230,57 @@ function PatternsPage(props: {
       </p>
       {notice ? <p class="banner">{notice}</p> : null}
       {!configured ? <p>schedule.team_id is not set.</p> : null}
+      {props.preview ? <PatternPreview preview={props.preview} people={people} /> : null}
       <PatternSection configured={configured} patterns={patterns} posts={posts} people={people} groups={groups} />
     </Shell>
+  );
+}
+
+const dispositionLabel = {
+  create: "Would create",
+  past: "Already started",
+  recorded: "Recorded or suppressed",
+  unconfirmed: "Publication unconfirmed · review in Shifts",
+  confirmed_leave: "Confirmed leave",
+  published_match: "Matching published shift",
+  conflict: "Schedule conflict",
+  inactive_employee: "Employee missing or inactive in directory",
+  inactive_group: "Scheduling group missing or inactive",
+  not_group_member: "Employee is not a confirmed group member",
+};
+
+function PatternPreview({ preview, people }: {
+  preview: Awaited<ReturnType<typeof previewShiftPatterns>>;
+  people: PersonOption[];
+}) {
+  if (!preview.ready) return <p class="banner warn">{preview.detail}</p>;
+  const names = new Map(people.map((person) => [person.aad_id, person.display_name]));
+  const upcoming = preview.plan.filter((row) => row.disposition !== "past");
+  upcoming.sort((a, b) => a.candidate.start - b.candidate.start);
+  const counts = upcoming.reduce<Record<string, number>>((total, row) => {
+    total[row.disposition] = (total[row.disposition] ?? 0) + 1;
+    return total;
+  }, {});
+  return (
+    <section class="card">
+      <h2>Pattern preview</h2>
+      <p>{preview.weeks}-week UTC horizon. Showing {Math.min(100, upcoming.length)} of {upcoming.length} upcoming occurrences.</p>
+      {Object.entries(dispositionLabel).filter(([status]) => counts[status]).map(([status, label]) => (
+        <p key={status}>{label} · {counts[status]}</p>
+      ))}
+      {upcoming.length ? (
+        <table>
+          <thead><tr><th>Employee</th><th>Starts (UTC)</th><th>Outcome</th></tr></thead>
+          <tbody>{upcoming.slice(0, 100).map(({ candidate, disposition }) => (
+            <tr key={`${candidate.ruleId}/${candidate.date}`}>
+              <td>{names.get(candidate.userId) ?? "Unresolved staff member"}</td>
+              <td>{new Date(candidate.start).toISOString().slice(0, 16).replace("T", " ")}</td>
+              <td>{dispositionLabel[disposition]}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      ) : null}
+    </section>
   );
 }
 
@@ -264,7 +319,7 @@ export async function loadPatternContext(env: Env): Promise<{
   const teamId = await scheduleTeamId(env);
   if (teamId && graphAvailable(env)) {
     try {
-      groups = await listSchedulingGroups(env, teamId);
+      groups = (await listSchedulingGroups(env, teamId)).filter((group) => group.isActive === true);
     } catch (err) {
       console.error("scheduling groups", err);
     }
@@ -272,9 +327,10 @@ export async function loadPatternContext(env: Env): Promise<{
   return { ...data, people, groups };
 }
 
-async function page(env: Env, user: UserRecord, notice?: string): Promise<Response> {
+async function page(env: Env, user: UserRecord, notice?: string, showPreview = false): Promise<Response> {
   const teamId = await scheduleTeamId(env);
   const data = await loadPatternContext(env);
+  const preview = showPreview ? await previewShiftPatterns(env) : undefined;
   return html(
     <PatternsPage
       user={user}
@@ -285,6 +341,7 @@ async function page(env: Env, user: UserRecord, notice?: string): Promise<Respon
       people={data.people}
       groups={data.groups}
       {...(notice ? { notice } : {})}
+      {...(preview ? { preview } : {})}
     />
   );
 }
@@ -306,13 +363,16 @@ export async function handlePatternRoutes(
   env: Env,
   user: UserRecord
 ): Promise<Response | undefined> {
-  const path = new URL(request.url).pathname;
+  const url = new URL(request.url);
+  const path = url.pathname;
   if (path !== "/agency/schedule/patterns" && !path.startsWith("/agency/schedule/patterns/")) return undefined;
   if (!PATTERN_PATHS.has(path)) return new Response("not found", { status: 404 });
   const denied = deny(user);
   if (denied) return denied;
 
-  if (request.method === "GET" && path === "/agency/schedule/patterns") return await page(env, user);
+  if (request.method === "GET" && path === "/agency/schedule/patterns") {
+    return await page(env, user, undefined, url.searchParams.get("preview") === "1");
+  }
   if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
   const crossOrigin = rejectCrossOrigin(request);
   if (crossOrigin) return crossOrigin;
@@ -329,7 +389,7 @@ export async function handlePatternRoutes(
     const weekdays = parseWeekdays(form.getAll("weekday").map(String));
     if (!userId || !schedulingGroupId) return new Response("user and scheduling group are required", { status: 400 });
     if (weekdays.length === 0) return new Response("pick at least one weekday", { status: 400 });
-    if (!/^\d{2}:\d{2}$/.test(start) || !/^\d{2}:\d{2}$/.test(end) || start === end) {
+    if (!shiftInterval("2026-01-01", start, end)) {
       return new Response("start and end are times, and they cannot be equal", { status: 400 });
     }
     const id = crypto.randomUUID();
@@ -372,16 +432,27 @@ export async function handlePatternRoutes(
     }
     const postId = String(form.get("postId") ?? "");
     const post = await env.DB.prepare(
-      `SELECT id, graph_shift_id, deleted_at FROM shift_pattern_posts WHERE id = ?1`
+      `SELECT p.id, p.graph_shift_id, p.deleted_at, r.user_id, r.scheduling_group_id
+         FROM shift_pattern_posts p JOIN shift_patterns r ON r.id = p.pattern_id
+        WHERE p.id = ?1 AND r.team_id = ?2`
     )
-      .bind(postId)
-      .first<{ id: string; graph_shift_id: string | null; deleted_at: string | null }>();
+      .bind(postId, teamId)
+      .first<{
+        id: string; graph_shift_id: string | null; deleted_at: string | null;
+        user_id: string; scheduling_group_id: string;
+      }>();
     if (!post?.graph_shift_id || post.deleted_at) return new Response("no posted shift to delete", { status: 404 });
     try {
+      const live = await getShift(env, teamId, post.graph_shift_id);
+      const shared = live.sharedShift;
+      if (live.id !== post.graph_shift_id || live.userId !== post.user_id ||
+          live.schedulingGroupId !== post.scheduling_group_id || live.isStagedForDeletion || live.draftShift ||
+          !shared || graphInstant(shared.startDateTime) <= Date.now()) {
+        return await page(env, user, "Only a future published shift with verified ownership and no staged edits can be deleted here.");
+      }
       await deleteShift(env, teamId, post.graph_shift_id, user.email);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "the delete failed";
-      return await page(env, user, `Shift not deleted: ${message}`);
+    } catch {
+      return await page(env, user, "Deletion could not be confirmed. Review the shift in Teams before retrying.");
     }
     await env.DB.prepare(
       `UPDATE shift_pattern_posts SET deleted_at = datetime('now'), deleted_by = ?2 WHERE id = ?1`

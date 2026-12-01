@@ -18,11 +18,11 @@
 // audit_log row before the HTTP call and another after it, success or
 // failure (CLAUDE.md §5). Callers cannot skip it.
 
+import { graphInstant } from "../lib/timezone";
 import { appendAudit } from "../lib/audit";
 import type { DirectoryUserInput } from "../lib/directory-merge";
 
 const GRAPH_ROOT = "https://graph.microsoft.com/v1.0";
-const GRAPH_ROOT_PREFIX = /^https:\/\/graph\.microsoft\.com\/v1\.0/;
 const TOKEN_CACHE_KEY = "graph:app_token";
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_ATTEMPTS = 3;
@@ -145,6 +145,7 @@ async function graphRequest(env: Env, method: Method, path: string, body?: unkno
     const res = await fetch(`${GRAPH_ROOT}${path}`, {
       method,
       headers,
+      redirect: "error",
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
@@ -175,8 +176,23 @@ async function graphGetAll<T>(env: Env, path: string, maxPages: number): Promise
   let next: string | undefined = path;
   for (let page = 0; next && page < maxPages; page++) {
     const res: { value?: T[]; "@odata.nextLink"?: string } = await graphGet(env, next);
-    items.push(...(res.value ?? []));
-    next = res["@odata.nextLink"]?.replace(GRAPH_ROOT_PREFIX, "");
+    if (!Array.isArray(res?.value)) throw new GraphError("Graph collection has no value array", 502);
+    items.push(...res.value);
+    const continuation = res["@odata.nextLink"];
+    next = undefined;
+    if (continuation != null) {
+      let url: URL;
+      try {
+        url = new URL(continuation);
+      } catch {
+        throw new GraphError("Invalid Graph continuation URL", 502);
+      }
+      if (url.origin !== "https://graph.microsoft.com" || url.username || url.password || url.hash ||
+          url.pathname !== `/v1.0${path.split("?")[0]}`) {
+        throw new GraphError("Unexpected Graph continuation URL", 502);
+      }
+      next = url.pathname.slice("/v1.0".length) + url.search;
+    }
   }
   if (next) {
     throw new GraphError(`GET ${path} has more than ${maxPages} pages; refusing a partial read`, 500);
@@ -225,7 +241,7 @@ async function auditedWrite<T>(
       actor: input.actor,
       action: `${input.action}_failed`,
       subject: input.subject,
-      detail: `${input.detail} — ${err instanceof Error ? err.message : String(err)}`.slice(0, 1000),
+      detail: `${input.detail} — ${err instanceof GraphError ? `Graph HTTP ${err.status}` : "request outcome unconfirmed"}`.slice(0, 1000),
     });
     throw err;
   }
@@ -364,12 +380,23 @@ export async function getChannel(
 // time-off request; a human does that in Shifts.
 // ---------------------------------------------------------------------------
 
+export interface ScheduleItem {
+  startDateTime: string;
+  endDateTime: string;
+  theme?: string;
+}
+
+interface ShiftItem extends ScheduleItem {
+  displayName?: string;
+}
+
 export interface ShiftLite {
   id: string;
   userId?: string;
-  displayName?: string;
-  startDateTime?: string;
-  endDateTime?: string;
+  schedulingGroupId?: string;
+  isStagedForDeletion?: boolean;
+  sharedShift?: ShiftItem;
+  draftShift?: ShiftItem;
 }
 
 export interface TimeOffReasonLite {
@@ -382,77 +409,119 @@ export interface TimeOffRequestLite {
   senderUserId?: string;
   startDateTime?: string;
   endDateTime?: string;
-  /** Read verbatim from Graph, never assumed. Typically pending/approved/declined. */
+  /** State is supplied by Graph. Unknown states are never treated as pending. */
   state?: string;
 }
 
 export interface TimeOffLite {
   id: string;
   userId?: string;
-  startDateTime?: string;
-  endDateTime?: string;
+  isStagedForDeletion?: boolean;
+  sharedTimeOff?: ScheduleItem;
+  draftTimeOff?: ScheduleItem;
 }
 
 export interface SchedulingGroupLite {
   id: string;
   displayName?: string;
+  isActive?: boolean;
+  userIds?: string[];
 }
 
-/** Times live under sharedShift (published) or draftShift (unpublished, not shown). */
-interface RawShift {
-  id: string;
+interface RawScheduleRecord {
+  id?: string;
   userId?: string;
-  sharedShift?: { displayName?: string; startDateTime?: string; endDateTime?: string };
-  startDateTime?: string;
-  endDateTime?: string;
+  isStagedForDeletion?: boolean;
 }
 
-interface RawTimeOffRequest {
-  id: string;
-  senderUserId?: string;
-  startDateTime?: string;
-  endDateTime?: string;
-  state?: string;
+interface RawShift extends RawScheduleRecord {
+  schedulingGroupId?: string;
+  sharedShift?: Partial<ShiftItem> | null;
+  draftShift?: Partial<ShiftItem> | null;
 }
 
-interface RawTimeOff {
-  id: string;
-  userId?: string;
-  startDateTime?: string;
-  endDateTime?: string;
+interface RawTimeOff extends RawScheduleRecord {
+  sharedTimeOff?: Partial<ScheduleItem> | null;
+  draftTimeOff?: Partial<ScheduleItem> | null;
 }
 
 const MAX_SCHEDULE_PAGES = 10;
 
-function parseShift(raw: RawShift): ShiftLite {
-  const start = raw.sharedShift?.startDateTime ?? raw.startDateTime;
-  const end = raw.sharedShift?.endDateTime ?? raw.endDateTime;
+function parseScheduleItem(item: Partial<ShiftItem> | null | undefined): ShiftItem | undefined {
+  if (item == null) return undefined;
+  const { startDateTime, endDateTime, theme, displayName } = item;
+  const start = graphInstant(startDateTime);
+  const end = graphInstant(endDateTime);
+  if (!startDateTime || !endDateTime || !Number.isFinite(start) || !Number.isFinite(end) || start >= end) {
+    throw new GraphError("Graph returned an invalid schedule interval", 502);
+  }
   return {
-    id: raw.id,
-    ...(raw.userId ? { userId: raw.userId } : {}),
-    ...(raw.sharedShift?.displayName ? { displayName: raw.sharedShift.displayName } : {}),
-    ...(start ? { startDateTime: start } : {}),
-    ...(end ? { endDateTime: end } : {}),
+    startDateTime,
+    endDateTime,
+    ...(typeof theme === "string" ? { theme } : {}),
+    ...(typeof displayName === "string" ? { displayName } : {}),
   };
 }
 
-/** GET /teams/{id}/schedule/shifts, on published (sharedShift) times. */
+function recordMetadata(raw: RawScheduleRecord) {
+  if (typeof raw?.id !== "string" || !raw.id || typeof raw.userId !== "string" || !raw.userId) {
+    throw new GraphError("Graph returned a schedule record without a required ID", 502);
+  }
+  return {
+    id: raw.id,
+    userId: raw.userId,
+    ...(typeof raw.isStagedForDeletion === "boolean" ? { isStagedForDeletion: raw.isStagedForDeletion } : {}),
+  };
+}
+
+function parseShift(raw: RawShift): ShiftLite {
+  const sharedShift = parseScheduleItem(raw?.sharedShift);
+  const draftShift = parseScheduleItem(raw?.draftShift);
+  if (!sharedShift && !draftShift) {
+    throw new GraphError("Graph returned a shift without a shared or draft interval", 502);
+  }
+  return {
+    ...recordMetadata(raw),
+    ...(raw.schedulingGroupId ? { schedulingGroupId: raw.schedulingGroupId } : {}),
+    ...(sharedShift ? { sharedShift } : {}),
+    ...(draftShift ? { draftShift } : {}),
+  };
+}
+
+/** GET /teams/{id}/schedule/shifts. Both versions are preserved for reconciliation. */
 export async function listShifts(env: Env, teamId: string): Promise<ShiftLite[]> {
-  requireAvailable(env);
   const raw = await graphGetAll<RawShift>(env, `${team(teamId)}/schedule/shifts`, MAX_SCHEDULE_PAGES);
   return raw.map(parseShift);
 }
 
-/** GET /teams/{id}/schedule/timesOff: confirmed time off, the state an approved request becomes. */
+/** Read the host schedule during configuration validation and the tenant spike. */
+export async function getSchedule(env: Env, teamId: string): Promise<{ enabled: boolean; timeZone: string }> {
+  const payload = await graphGet<{ enabled?: unknown; timeZone?: unknown }>(env, `${team(teamId)}/schedule`);
+  if (typeof payload?.enabled !== "boolean" || typeof payload.timeZone !== "string" || !payload.timeZone) {
+    throw new GraphError("Graph returned an invalid Teams schedule", 502);
+  }
+  return { enabled: payload.enabled, timeZone: payload.timeZone };
+}
+
+export async function getShift(env: Env, teamId: string, shiftId: string): Promise<ShiftLite> {
+  return parseShift(await graphGet<RawShift>(env, `${team(teamId)}/schedule/shifts/${encodeURIComponent(shiftId)}`));
+}
+
+/** GET /teams/{id}/schedule/timesOff. Only shared intervals are confirmed leave. */
 export async function listTimesOff(env: Env, teamId: string): Promise<TimeOffLite[]> {
-  requireAvailable(env);
   const raw = await graphGetAll<RawTimeOff>(env, `${team(teamId)}/schedule/timesOff`, MAX_SCHEDULE_PAGES);
-  return raw.map((r) => ({
-    id: r.id,
-    ...(r.userId ? { userId: r.userId } : {}),
-    ...(r.startDateTime ? { startDateTime: r.startDateTime } : {}),
-    ...(r.endDateTime ? { endDateTime: r.endDateTime } : {}),
-  }));
+  return raw.map((item) => {
+    const sharedTimeOff = parseScheduleItem(item?.sharedTimeOff);
+    const draftTimeOff = parseScheduleItem(item?.draftTimeOff);
+    if (!sharedTimeOff && !draftTimeOff) {
+      throw new GraphError("Graph returned time off without a shared or draft interval", 502);
+    }
+    return {
+      ...recordMetadata(item),
+      ...(sharedTimeOff ? { sharedTimeOff } : {}),
+      ...(draftTimeOff ? { draftTimeOff } : {}),
+    };
+  });
 }
 
 /** GET /teams/{id}/schedule/timeOffReasons, for the request form's dropdown. */
@@ -469,29 +538,48 @@ export async function listTimeOffReasons(env: Env, teamId: string): Promise<Time
 /** GET /teams/{id}/schedule/timeOffRequests, whatever their state. Callers filter. */
 export async function listTimeOffRequests(env: Env, teamId: string): Promise<TimeOffRequestLite[]> {
   requireAvailable(env);
-  const raw = await graphGetAll<RawTimeOffRequest>(
+  const raw = await graphGetAll<TimeOffRequestLite>(
     env,
     `${team(teamId)}/schedule/timeOffRequests`,
     MAX_SCHEDULE_PAGES
   );
-  return raw.map((r) => ({
+  return raw.map(readTimeOffRequest);
+}
+
+function readTimeOffRequest(r: TimeOffRequestLite): TimeOffRequestLite {
+  if (typeof r?.id !== "string" || !r.id) throw new GraphError("Graph returned a time off request without an ID", 502);
+  return {
     id: r.id,
-    ...(r.senderUserId ? { senderUserId: r.senderUserId } : {}),
-    ...(r.startDateTime ? { startDateTime: r.startDateTime } : {}),
-    ...(r.endDateTime ? { endDateTime: r.endDateTime } : {}),
-    ...(r.state ? { state: r.state } : {}),
-  }));
+    ...(typeof r.senderUserId === "string" ? { senderUserId: r.senderUserId } : {}),
+    ...(typeof r.startDateTime === "string" ? { startDateTime: r.startDateTime } : {}),
+    ...(typeof r.endDateTime === "string" ? { endDateTime: r.endDateTime } : {}),
+    ...(typeof r.state === "string" ? { state: r.state } : {}),
+  };
+}
+
+/** Read the latest request state before a decision or for readback in the spike. */
+export async function getTimeOffRequest(env: Env, teamId: string, requestId: string): Promise<TimeOffRequestLite> {
+  const request = readTimeOffRequest(await graphGet<TimeOffRequestLite>(
+    env, `${team(teamId)}/schedule/timeOffRequests/${encodeURIComponent(requestId)}`
+  ));
+  if (request.id !== requestId) throw new GraphError("Graph returned a different time off request", 502);
+  return request;
 }
 
 /** GET /teams/{id}/schedule/schedulingGroups, so a shift pattern can name one. */
 export async function listSchedulingGroups(env: Env, teamId: string): Promise<SchedulingGroupLite[]> {
   requireAvailable(env);
-  const raw = await graphGetAll<{ id: string; displayName?: string }>(
+  const raw = await graphGetAll<SchedulingGroupLite>(
     env,
     `${team(teamId)}/schedule/schedulingGroups`,
     MAX_SCHEDULE_PAGES
   );
-  return raw.map((g) => ({ id: g.id, ...(g.displayName ? { displayName: g.displayName } : {}) }));
+  return raw.map((g) => ({
+    id: g.id,
+    ...(g.displayName ? { displayName: g.displayName } : {}),
+    ...(typeof g.isActive === "boolean" ? { isActive: g.isActive } : {}),
+    ...(Array.isArray(g.userIds) && g.userIds.every((id) => typeof id === "string") ? { userIds: g.userIds } : {}),
+  }));
 }
 
 /**
@@ -570,7 +658,7 @@ export async function createShift(
           theme: "blue",
         },
       }),
-    (result) => (result.id ? `posted as ${result.id}` : "posted, id unconfirmed")
+    (result) => (result.id ? `Graph returned id ${result.id}` : "Graph returned no shift ID")
   );
   return created.id ? { graphId: created.id } : {};
 }

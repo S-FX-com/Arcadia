@@ -67,7 +67,9 @@ From Phase 2, `src/lib/rbac.ts` holds these capabilities. Today it holds the v5 
 | `admin_roles_superadmin` | Grant or revoke Superadmin |
 | `manage_departments` | Department structure and membership |
 | `manage_crm` | Clients, contacts, notes, services, POCs, option lists |
-| `manage_schedule` | Shifts configuration and publishing |
+| `manage_schedule` | Schedule Team, policy, destinations and jobs. Includes both narrower scheduling capabilities in Phase 7 |
+| `manage_schedule_rules` | Phase 7 proposed capability for rule, one-off and import management |
+| `publish_schedule` | Phase 7 proposed capability for publishing and retrying owned shifts |
 | `manage_integrations` | Connect/disconnect Enque; link client orgs |
 | `use_workspaces` | Enter client workspace mode in Ask Arcadia; read the client memory corpus |
 | `admin_ai` | Model routing and spend ceiling |
@@ -176,7 +178,7 @@ Each phase gets its own branch, `sfx/v6-phase-N-<slug>`, and one PR. Phase 0 ran
 | 4 | Client CRM (organization-first) | Not started |
 | 5 | Services (client ↔ department) and Clients Overview | Not started |
 | 6 | Ask Arcadia, rebuilt (global, structured) | Not started |
-| 7 | Schedule: Arcadia-authored shifts pushed to Teams (go/no-go) | Not started |
+| 7 | Schedule: Arcadia-authored shifts pushed to Teams (go/no-go) | Local calendar, rule editor, and SharePoint mapping preview on the working branch. Phase 2 and the tenant spike are pending. See [scheduling runbook](docs/scheduling.md) |
 | 8 | Integrations framework and Enque | Not started |
 | 9 | Client memory (Workspaces pipeline) | Not started |
 | 10 | Workspace mode in Ask Arcadia | Not started |
@@ -224,7 +226,7 @@ Flag these to Shane and stop.
 | 0, 1, and every migration | In GitHub: **Actions → Apply D1 migrations → Run workflow**, type `apply`. It exports the DB to R2 (and attaches the backup to the run), then applies pending migrations. The first run also pushes the `v5-final` tag. A drop is applied after its code is deployed (§6). Terminal fallback: `npm run db:export && npm run db:migrate:remote` |
 | 1 | Follow `docs/teardown-v5.md` "Order of operations": deploy `main` (the v4 DO migration destroys Radar/Ledger/Dispatcher storage), then run Apply D1 migrations for 0002, then, once stable, run the teardown commands |
 | 2 | Graph application consent: `User.Read.All` (roster). Remove unused permissions from the app registration (unused delegated scopes are listed in `docs/teardown-v5.md`). The Schedule permissions are still in use until Phase 7 decides. Phase 2 lists the final set here |
-| 7 | Consent `Schedule.ReadWrite.All`; pick the Shifts host Team; make the go/no-go call |
+| 7 | Pick a disposable Shifts Team and authorize scoped consent. Run the shift and leave spike, choose the supported approval and message transports, confirm office delegation and migration, then make the go/no-go call |
 | 8 | `wrangler secret put SETTINGS_ENCRYPTION_KEY`; provide Enque API docs and a test key in `docs/vendor/enque/` |
 | 9 | Consent `ChannelMessage.Read.All`, `Chat.Read.All`, `Team.ReadBasic.All`, `Channel.ReadBasic.All`; go/no-go per Teams source |
 | 6+ | Set the AI Gateway monthly spend ceiling |

@@ -164,6 +164,15 @@ describe("the kept pages", () => {
     });
   }
 
+  it("allows only the existing pattern administrators to preview enabled patterns", async () => {
+    const path = "/agency/schedule/patterns?preview=1";
+    const denied = await call(path, SPECIALIST);
+    expect(denied.status).toBe(403);
+    const preview = await call(path, SUPERADMIN);
+    expect(preview.status).toBe(200);
+    expect(await preview.text()).toContain("Graph credentials are not configured. No shifts were posted.");
+  });
+
   it("hides /clients from everyone without manage_clients", async () => {
     for (const role of ["specialist", "lead"] as const) {
       for (const path of ["/clients", "/clients/abc"]) {

@@ -5,12 +5,10 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  approvedDaysByPerson,
   daySpan,
   daysInRange,
   formatDateParam,
-  groupByDay,
-  isoWithinRange,
+  groupPublishedByDay,
   monthRange,
   parseDateParam,
   shiftPeriod,
@@ -81,43 +79,9 @@ describe("parseDateParam / formatDateParam", () => {
 
   it("falls back on anything malformed, missing, or absent — never throws", () => {
     const fallback = new Date("2000-01-01T00:00:00Z");
-    for (const bad of [null, undefined, "", "not-a-date", "2026-13-40", "08/27/2026"]) {
+    for (const bad of [null, undefined, "", "not-a-date", "2026-13-40", "2026-02-29", "08/27/2026"]) {
       expect(parseDateParam(bad, fallback).getTime()).toBe(fallback.getTime());
     }
-  });
-});
-
-describe("isoWithinRange", () => {
-  const range = weekRange(new Date("2026-08-27T00:00:00Z")); // Mon 24 – Sun 30
-
-  it("includes both boundary days", () => {
-    expect(isoWithinRange("2026-08-24T00:00:00Z", range)).toBe(true);
-    expect(isoWithinRange("2026-08-30T23:59:00Z", range)).toBe(true);
-  });
-
-  it("excludes the day immediately outside either edge", () => {
-    expect(isoWithinRange("2026-08-23T23:59:00Z", range)).toBe(false);
-    expect(isoWithinRange("2026-08-31T00:00:00Z", range)).toBe(false);
-  });
-
-  it("treats undefined or unparseable input as out of range, not a crash", () => {
-    expect(isoWithinRange(undefined, range)).toBe(false);
-    expect(isoWithinRange("not a date", range)).toBe(false);
-  });
-});
-
-describe("groupByDay", () => {
-  it("buckets items onto their calendar day and drops undated ones", () => {
-    const items = [
-      { id: "a", at: "2026-08-24T09:00:00Z" },
-      { id: "b", at: "2026-08-24T17:00:00Z" },
-      { id: "c", at: "2026-08-25T09:00:00Z" },
-      { id: "d", at: undefined },
-    ];
-    const groups = groupByDay(items, (i) => i.at);
-    expect(groups.get("2026-08-24")?.map((i) => i.id)).toEqual(["a", "b"]);
-    expect(groups.get("2026-08-25")?.map((i) => i.id)).toEqual(["c"]);
-    expect([...groups.values()].flat().find((i) => i.id === "d")).toBeUndefined();
   });
 });
 
@@ -133,15 +97,23 @@ describe("daySpan", () => {
   });
 });
 
-describe("approvedDaysByPerson", () => {
-  it("sums only approved requests, case-insensitive on email", () => {
-    const totals = approvedDaysByPerson([
-      { requested_by: "Vicky@S-FX.com", start_date: "2026-08-24", end_date: "2026-08-25", status: "approved" },
-      { requested_by: "vicky@s-fx.com", start_date: "2026-09-01", end_date: "2026-09-01", status: "approved" },
-      { requested_by: "vicky@s-fx.com", start_date: "2026-09-10", end_date: "2026-09-12", status: "pending" },
-      { requested_by: "diego@s-fx.com", start_date: "2026-08-01", end_date: "2026-08-01", status: "declined" },
-    ]);
-    expect(totals.get("vicky@s-fx.com")).toBe(3); // 2 + 1, pending excluded
-    expect(totals.has("diego@s-fx.com")).toBe(false); // declined contributes nothing, not a zero row
+
+describe("Eastern calendar", () => {
+  it("clips overnight and multiday records, excluding draft and exclusive-midnight endings", () => {
+    const published = {
+      startDateTime: "2026-12-01T03:00:00Z",
+      endDateTime: "2026-12-02T05:00:00Z",
+    };
+    const range = {
+      start: new Date("2026-11-30T00:00:00Z"),
+      end: new Date("2026-12-02T00:00:00Z"),
+    };
+    const groups = groupPublishedByDay([{ id: "published", published }, { id: "draft" }], range, (item) => item.published);
+    expect(groups.get("2026-11-30")).toMatchObject([{
+      item: { id: "published" }, allDay: false,
+      interval: { start: Date.parse(published.startDateTime), end: Date.parse("2026-12-01T05:00:00Z") },
+    }]);
+    expect(groups.get("2026-12-01")).toMatchObject([{ item: { id: "published" }, allDay: true }]);
+    expect(groups.get("2026-12-02")).toEqual([]);
   });
 });
