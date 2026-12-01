@@ -215,11 +215,14 @@ export async function completeLogin(
  * DEV_MODE reaching production vars by accident still cannot open
  * arcadia.s-fx.com — the flag alone is not enough.
  */
-function devIdentity(env: Env, request: Request): Identity | null {
-  if (env.DEV_MODE !== "true") return null;
+export function isLocalDevRequest(env: Env, request: Request): boolean {
+  if (env.DEV_MODE !== "true") return false;
   const host = new URL(request.url).hostname;
-  if (host !== "localhost" && host !== "127.0.0.1" && host !== "[::1]") return null;
-  return { email: "dev@localhost" };
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+}
+
+function devIdentity(env: Env, request: Request): Identity | null {
+  return isLocalDevRequest(env, request) ? { email: "dev@localhost" } : null;
 }
 
 /** The signed cookie, or null. Never throws — an absent session is not an error. */

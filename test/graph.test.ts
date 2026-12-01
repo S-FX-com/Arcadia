@@ -10,6 +10,8 @@ import {
   GraphError,
   listMemberUsers,
   listSchedulingGroups,
+  getSchedule,
+  getTimeOffRequest,
   listShifts,
   listTeams,
   listTimeOffReasons,
@@ -165,13 +167,15 @@ describe("Schedule reads", () => {
     ]);
   });
 
-  it("parses a shift's published (sharedShift) time over an unpublished draft one", async () => {
+  it("preserves the separately published and draft shift versions", async () => {
     reply(() =>
       json({
         value: [
           {
             id: "s1",
             userId: "u1",
+            schedulingGroupId: "g1",
+            isStagedForDeletion: false,
             sharedShift: { displayName: "Morning", startDateTime: "2026-08-24T09:00:00Z", endDateTime: "2026-08-24T17:00:00Z" },
             draftShift: { displayName: "Draft", startDateTime: "2026-08-24T06:00:00Z", endDateTime: "2026-08-24T07:00:00Z" },
           },
@@ -179,8 +183,55 @@ describe("Schedule reads", () => {
       })
     );
     expect(await listShifts(makeEnv(), "team-1")).toEqual([
-      { id: "s1", userId: "u1", displayName: "Morning", startDateTime: "2026-08-24T09:00:00Z", endDateTime: "2026-08-24T17:00:00Z" },
+      {
+        id: "s1", userId: "u1", schedulingGroupId: "g1", isStagedForDeletion: false,
+        sharedShift: { displayName: "Morning", startDateTime: "2026-08-24T09:00:00Z", endDateTime: "2026-08-24T17:00:00Z" },
+        draftShift: { displayName: "Draft", startDateTime: "2026-08-24T06:00:00Z", endDateTime: "2026-08-24T07:00:00Z" },
+      },
     ]);
+  });
+
+  it("preserves confirmed and staged time off without exposing leave reasons", async () => {
+    const interval = { startDateTime: "2026-12-07T09:00:00-05:00", endDateTime: "2026-12-07T12:00:00-05:00", theme: "darkBlue" };
+    const draft = { ...interval, endDateTime: "2026-12-07T13:00:00-05:00" };
+    reply(() => json({ value: [
+      { id: "t1", userId: "u1", sharedTimeOff: { ...interval, timeOffReasonId: "private" }, draftTimeOff: draft, isStagedForDeletion: true },
+      { id: "t2", userId: "u2", sharedTimeOff: null, draftTimeOff: draft },
+    ] }));
+    expect(await listTimesOff(makeEnv(), "team-1")).toEqual([
+      { id: "t1", userId: "u1", sharedTimeOff: interval, draftTimeOff: draft, isStagedForDeletion: true },
+      { id: "t2", userId: "u2", draftTimeOff: draft },
+    ]);
+  });
+
+  it("rejects flat, incomplete, and invalid confirmed leave records", async () => {
+    const startDateTime = "2026-12-07T09:00:00Z";
+    const endDateTime = "2026-12-07T12:00:00Z";
+    for (const row of [
+      { id: "t1", userId: "u1", startDateTime, endDateTime },
+      { id: "t1", userId: "u1", sharedTimeOff: { startDateTime } },
+      { id: "t1", userId: "u1", sharedTimeOff: { startDateTime, endDateTime: "2026-12-07T12:00:00" } },
+      { id: "t1", sharedTimeOff: { startDateTime, endDateTime } },
+    ]) {
+      reply(() => json({ value: [row] }));
+      await expect(listTimesOff(makeEnv(), "team-1")).rejects.toMatchObject({ status: 502 });
+    }
+  });
+
+  it("preserves scheduling-group activity and membership", async () => {
+    const group = { id: "g1", displayName: "Office", isActive: false, userIds: ["u1"] };
+    reply(() => json({ value: [group] }));
+    expect(await listSchedulingGroups(makeEnv(), "team-1")).toEqual([group]);
+  });
+
+  it("reads the configured Team schedule and one time-off request without exposing reason fields", async () => {
+    reply(() => json({ enabled: true, timeZone: "America/New_York" }));
+    expect(await getSchedule(makeEnv(), "team-1")).toEqual({ enabled: true, timeZone: "America/New_York" });
+    reply(() => json({ id: "req/a", state: "pending", senderUserId: "staff", senderMessage: "private" }));
+    expect(await getTimeOffRequest(makeEnv(), "team-1", "req/a")).toEqual({ id: "req/a", state: "pending", senderUserId: "staff" });
+    expect(graphCalls()[1]?.url).toMatch(/timeOffRequests\/req%2Fa$/);
+    reply(() => json({ id: "different" }));
+    await expect(getTimeOffRequest(makeEnv(), "team-1", "req/a")).rejects.toMatchObject({ status: 502 });
   });
 
   it("reads time-off request state verbatim", async () => {
@@ -212,6 +263,24 @@ describe("paging", () => {
     expect(graphCalls()[1]?.url).toBe("https://graph.microsoft.com/v1.0/users?$skiptoken=abc");
   });
 
+  it("rejects continuations outside the original Graph v1.0 collection", async () => {
+    for (const next of [
+      "https://graph.microsoft.com.evil.test/v1.0/users?skip=1",
+      "https://graph.microsoft.com/v1.0/teams?skip=1",
+      "https://graph.microsoft.com/beta/users?skip=1",
+    ]) {
+      calls = [];
+      reply(() => json({ value: [], "@odata.nextLink": next }));
+      await expect(listMemberUsers(makeEnv())).rejects.toMatchObject({ status: 502 });
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  it("rejects an incomplete collection response", async () => {
+    reply(() => json({}));
+    await expect(listShifts(makeEnv(), "team-1")).rejects.toMatchObject({ status: 502 });
+  });
+
   it("stops at the page cap and throws instead of returning a partial collection", async () => {
     const env = makeEnv();
     for (let i = 0; i < 20; i++) {
@@ -238,9 +307,9 @@ describe("retries", () => {
   it("retries a throttled GET after Retry-After", async () => {
     reply(
       () => json({ error: { code: "TooManyRequests" } }, { status: 429, headers: { "Retry-After": "0" } }),
-      () => json({ value: [{ id: "s1" }] })
+      () => json({ value: [] })
     );
-    expect(await listShifts(makeEnv(), "team-1")).toEqual([{ id: "s1" }]);
+    expect(await listShifts(makeEnv(), "team-1")).toEqual([]);
     expect(graphCalls()).toHaveLength(2);
   });
 
@@ -355,7 +424,8 @@ describe("createTimeOffRequest", () => {
       "graph_create_time_off_request_started",
       "graph_create_time_off_request_failed",
     ]);
-    expect(audits[1]?.detail).toContain("invalid senderUserId");
+    expect(audits[1]?.detail).toContain("Graph HTTP 400");
+    expect(audits[1]?.detail).not.toContain("invalid senderUserId");
   });
 });
 

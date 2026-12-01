@@ -1,15 +1,3 @@
-// Schedule — Teams Shifts, read live. Department-wide: which Team hosts the
-// schedule lives in config('schedule.team_id'), set by an admin_users holder.
-// Phase 7 rebuilds or removes this page.
-//
-// Two things this page deliberately does NOT do, both stated on the page
-// itself rather than silently:
-//   - It never approves or declines a time-off request. A human does that
-//     natively in Shifts; this page only reads the result.
-//   - It never invents a number. A person with nothing recorded shows
-//     nothing, not a zero — matching the standard the old Client Health
-//     placeholder held itself to.
-
 import {
   createTimeOffRequest,
   graphAvailable,
@@ -18,46 +6,49 @@ import {
   listTimeOffReasons,
   listTimeOffRequests,
   listTimesOff,
-  userDisplayName,
   type ShiftLite,
   type TeamLite,
   type TimeOffLite,
   type TimeOffReasonLite,
 } from "../integrations/graph";
 import {
-  approvedDaysByPerson,
   dayLabel,
   daysInRange,
   daySpan,
   formatDateParam,
-  groupByDay,
-  isoWithinRange,
+  easternRangeLabel,
+  groupPublishedByDay,
   parseDateParam,
   rangeFor,
   shiftPeriod,
-  timeLabel,
   type CalendarView,
 } from "../lib/schedule";
+import { calendarDate, easternDay, localDate } from "../lib/timezone";
 import { appendAudit } from "../lib/audit";
 import {
   can,
-  canViewPersonRecord,
   requireCapability,
   UnauthorizedError,
   type Identity,
   type UserRecord,
 } from "../lib/rbac";
+import { buildDailySummary } from "../schedule/daily-ooo";
 import { scheduleTeamId } from "../schedule/post-patterns";
+import { canOpenRuleEditor, handleRuleEditor } from "./schedule-rules";
 import { handlePatternRoutes, loadPatternContext, PatternSection } from "./patterns";
 import { html, Pill, rejectCrossOrigin, Shell } from "./shell";
 
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+type PublishedDays<T> = ReturnType<typeof groupPublishedByDay<T>>;
+interface CalendarPerson {
+  id: string;
+  displayName: string;
+  department: string | null;
+}
 
 interface TimeOffRow {
   id: string;
   graph_request_id: string | null;
   requested_by: string;
-  reason: string | null;
   start_date: string;
   end_date: string;
   status: "pending" | "approved" | "declined";
@@ -65,13 +56,16 @@ interface TimeOffRow {
   last_synced_at: string | null;
 }
 
-function navHref(view: CalendarView, date: Date): string {
-  return `/agency/schedule?view=${view}&date=${formatDateParam(date)}`;
+function navHref(view: CalendarView, date: Date, employee: string, department: string): string {
+  const params = new URLSearchParams({ view, date: formatDateParam(date) });
+  if (employee) params.set("employee", employee);
+  if (department) params.set("department", department);
+  return `/agency/schedule?${params}`;
 }
 
 function nameFor(id: string | undefined, names: Record<string, string>): string {
   if (!id) return "unassigned";
-  return names[id] ?? "unknown specialist";
+  return names[id] ?? "Unresolved staff member";
 }
 
 // ---------------------------------------------------------------------------
@@ -81,8 +75,8 @@ function nameFor(id: string | undefined, names: Record<string, string>): string 
 function CalendarGrid(props: {
   view: CalendarView;
   days: Date[];
-  shiftsByDay: Map<string, ShiftLite[]>;
-  timeOffByDay: Map<string, TimeOffLite[]>;
+  shiftsByDay: PublishedDays<ShiftLite>;
+  timeOffByDay: PublishedDays<TimeOffLite>;
   names: Record<string, string>;
 }) {
   const { view, days, shiftsByDay, timeOffByDay, names } = props;
@@ -90,6 +84,7 @@ function CalendarGrid(props: {
     <div class={`schedule-grid schedule-${view}`}>
       {days.map((day) => {
         const key = formatDateParam(day);
+        const bounds = easternDay(key);
         const shifts = shiftsByDay.get(key) ?? [];
         const timeOff = timeOffByDay.get(key) ?? [];
         return (
@@ -99,18 +94,18 @@ function CalendarGrid(props: {
               <p class="empty">nothing scheduled</p>
             ) : (
               <>
-                {shifts.map((s) => (
-                  <p class="schedule-shift">
+                {shifts.map(({ item: s, interval }) => (
+                  <p key={s.id} class="schedule-shift">
                     <small class="muted">
-                      {timeLabel(s.startDateTime)}–{timeLabel(s.endDateTime)}
+                      {easternRangeLabel(interval, bounds)}
                     </small>{" "}
                     {nameFor(s.userId, names)}
-                    {s.displayName ? <small class="muted"> · {s.displayName}</small> : null}
+                    {s.sharedShift?.displayName ? <small class="muted"> · {s.sharedShift.displayName}</small> : null}
                   </p>
                 ))}
-                {timeOff.map((t) => (
-                  <p class="schedule-timeoff">
-                    <span class="tag">off</span> {nameFor(t.userId, names)}
+                {timeOff.map(({ item: t, interval, allDay }) => (
+                  <p key={t.id} class="schedule-timeoff">
+                    <span class="tag">off</span> {nameFor(t.userId, names)} · {allDay ? "All day" : easternRangeLabel(interval, bounds)}
                   </p>
                 ))}
               </>
@@ -134,15 +129,20 @@ function SchedulePage(props: {
   view: CalendarView;
   date: Date;
   days: Date[];
-  shiftsByDay: Map<string, ShiftLite[]>;
-  timeOffByDay: Map<string, TimeOffLite[]>;
+  shiftsByDay: PublishedDays<ShiftLite>;
+  timeOffByDay: PublishedDays<TimeOffLite>;
   names: Record<string, string>;
   loadError?: string;
   reasons: TimeOffReasonLite[];
   myRequests: TimeOffRow[];
-  management: Array<{ email: string; displayName: string | null; days: number }>;
+  people: CalendarPerson[];
+  employee: string;
+  department: string;
+  today: Date;
+  todayOff: ReturnType<typeof buildDailySummary>;
   canAdmin: boolean;
   actionError?: string;
+  showRuleEditor?: boolean;
   /** Graph group id stored as schedule.team_id, when an admin has set one. */
   currentTeamId?: string;
   teamOptions: TeamLite[];
@@ -165,7 +165,7 @@ function SchedulePage(props: {
     loadError,
     reasons,
     myRequests,
-    management,
+    people, employee, department, today, todayOff,
     canAdmin,
     actionError,
     currentTeamId,
@@ -173,18 +173,24 @@ function SchedulePage(props: {
     teamOptionsSource,
   } = props;
 
+  const departments = [...new Set(people.flatMap((person) => person.department ? [person.department] : []))].sort();
+  const href = (target: CalendarView, day: Date) => navHref(target, day, employee, department);
+  const todayBounds = easternDay(formatDateParam(today));
+
   return (
     <Shell
       title="Arcadia — schedule"
       heading="Schedule"
       user={user}
       current="schedule"
-      lede="Teams Shifts, read live. Arcadia files a time-off request; a human approves it in Shifts, same as always — she reads the result back, she does not decide."
+      lede="Published shifts and confirmed time off from Teams Shifts. Times are shown in Eastern Time."
       status={
         !graphOk ? (
           <Pill tone="warn">Graph · not connected</Pill>
         ) : !configured ? (
           <Pill tone="warn">Shifts team · not configured</Pill>
+        ) : loadError ? (
+          <Pill tone="warn">Schedule unavailable</Pill>
         ) : (
           <Pill tone="ok">Connected</Pill>
         )
@@ -210,6 +216,7 @@ function SchedulePage(props: {
         <p class="banner warn">{actionError}</p>
       ) : null}
 
+      {props.showRuleEditor ? <p><a href="/agency/schedule/manage">Manage Schedule</a></p> : null}
       {canAdmin ? (
         <section class="card">
           <h3>Configure the Shifts team</h3>
@@ -260,20 +267,54 @@ function SchedulePage(props: {
         Shifts — {view === "week" ? "week" : "month"} of {formatDateParam(days[0] ?? date)}
       </h2>
       <p class="jump">
-        <a href={navHref(view, shiftPeriod(view, date, -1))}>← previous</a>
-        <a href={navHref("week", new Date())}>today</a>
-        <a href={navHref(view, shiftPeriod(view, date, 1))}>next →</a>
-        <a href={navHref(view === "week" ? "month" : "week", date)}>
+        <a href={href(view, shiftPeriod(view, date, -1))}>← previous</a>
+        <a href={href("week", today)}>today</a>
+        <a href={href(view, shiftPeriod(view, date, 1))}>next →</a>
+        <a href={href(view === "week" ? "month" : "week", date)}>
           switch to {view === "week" ? "month" : "week"} view
         </a>
       </p>
-      {configured && graphOk ? (
-        <CalendarGrid view={view} days={days} shiftsByDay={shiftsByDay} timeOffByDay={timeOffByDay} names={names} />
+      {configured && graphOk && !loadError ? (
+        <>
+          <form method="get" action="/agency/schedule" class="inline">
+            <input type="hidden" name="view" value={view} />
+            <input type="hidden" name="date" value={formatDateParam(date)} />
+            <label>Employee{" "}
+              <select name="employee">
+                <option value="">Everyone</option>
+                {people.map((person) => (
+                  <option value={person.id} selected={employee === person.id}>{person.displayName}</option>
+                ))}
+              </select>
+            </label>
+            <label>Department{" "}
+              <select name="department">
+                <option value="">All departments</option>
+                {departments.map((name) => <option value={name} selected={department === name}>{name}</option>)}
+              </select>
+            </label>
+            <button type="submit">Apply filters</button>
+          </form>
+          <CalendarGrid view={view} days={days} shiftsByDay={shiftsByDay} timeOffByDay={timeOffByDay} names={names} />
+          <section class="card">
+            <h3>Out of office today · {dayLabel(today)}</h3>
+            {todayOff.unresolved ? <p>Some absences could not be matched to the staff directory.</p> : null}
+            {todayOff.absences.length ? (
+              <ul>{todayOff.absences.map(({ userId, name, intervals, allDay }) => (
+                <li key={userId}>
+                  {name || "Unresolved staff member"} · {allDay ? "All day" : intervals.map((interval) =>
+                    easternRangeLabel(interval, todayBounds)).join(", ")}
+                </li>
+              ))}</ul>
+            ) : <p>No confirmed absences today.</p>}
+          </section>
+        </>
       ) : (
-        <p class="empty">Nothing to show until Schedule is connected and configured.</p>
+        <p class="empty">Live schedule data is unavailable.</p>
       )}
 
       <h2 id="request">Request time off</h2>
+      <p><a href="https://teams.microsoft.com/">Open Microsoft Teams</a> and select Shifts to submit or track a request.</p>
       {aadId ? (
         <section class="card">
           <form method="post" action="/agency/schedule/request-time-off">
@@ -295,9 +336,6 @@ function SchedulePage(props: {
                 </select>
               </p>
             ) : null}
-            <p>
-              <input type="text" name="reason" placeholder="A note for your manager (optional)" size={40} />
-            </p>
             <button class="primary" type="submit">
               File request
             </button>
@@ -326,7 +364,6 @@ function SchedulePage(props: {
             <tr>
               <th>Dates</th>
               <th>Days</th>
-              <th>Reason</th>
               <th>Status</th>
               <th>Filed</th>
             </tr>
@@ -339,12 +376,8 @@ function SchedulePage(props: {
                 </td>
                 <td>{daySpan(r.start_date, r.end_date)}</td>
                 <td>
-                  <small class="muted">{r.reason ?? "—"}</small>
-                </td>
-                <td>
                   <Pill tone={r.status === "approved" ? "ok" : r.status === "declined" ? "danger" : "warn"}>
-                    {r.status}
-                    {!r.graph_request_id ? " · not filed in Shifts" : ""}
+                    {r.graph_request_id ? `${r.status} · last recorded` : "Filing unconfirmed"}
                   </Pill>
                 </td>
                 <td>
@@ -355,34 +388,6 @@ function SchedulePage(props: {
           </tbody>
         </table>
       )}
-
-      {management.length > 0 ? (
-        <>
-          <h2 id="management">Approved time off — management</h2>
-          <p>
-            <small class="muted">
-              Visible to each person, their lead, and Shane — the same rule person records
-              use everywhere else. Approved days only; pending and declined requests carry no total.
-            </small>
-          </p>
-          <table>
-            <thead>
-              <tr>
-                <th>Person</th>
-                <th>Approved days off</th>
-              </tr>
-            </thead>
-            <tbody>
-              {management.map((m) => (
-                <tr>
-                  <td>{m.displayName ?? m.email}</td>
-                  <td>{m.days}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      ) : null}
 
       {props.showPatterns && props.patterns ? (
         <PatternSection
@@ -401,74 +406,58 @@ function SchedulePage(props: {
 // Data loading
 // ---------------------------------------------------------------------------
 
-async function loadCalendarData(env: Env, range: ReturnType<typeof rangeFor>) {
+async function loadCalendarData(
+  env: Env,
+  range: ReturnType<typeof rangeFor>,
+  today: Date,
+  employee: string,
+  department: string
+) {
   const teamId = await scheduleTeamId(env);
   const graphOk = graphAvailable(env);
   const empty = {
-    teamId,
-    graphOk,
-    shiftsByDay: new Map<string, ShiftLite[]>(),
-    timeOffByDay: new Map<string, TimeOffLite[]>(),
+    teamId, graphOk,
+    shiftsByDay: new Map() as PublishedDays<ShiftLite>,
+    timeOffByDay: new Map() as PublishedDays<TimeOffLite>,
+    todayOff: { absences: [], unresolved: 0 } as ReturnType<typeof buildDailySummary>,
     names: {} as Record<string, string>,
+    people: [] as CalendarPerson[],
     reasons: [] as TimeOffReasonLite[],
     loadError: undefined as string | undefined,
   };
   if (!teamId || !graphOk) return empty;
 
   try {
-    const [allShifts, allTimeOff, reasons] = await Promise.all([
+    const [shifts, timeOff, reasons, roster] = await Promise.all([
       listShifts(env, teamId),
       listTimesOff(env, teamId),
       listTimeOffReasons(env, teamId).catch(() => [] as TimeOffReasonLite[]),
+      env.DB.prepare(
+        `SELECT p.aad_id AS id, TRIM(p.display_name) AS displayName,
+                COALESCE(NULLIF(TRIM(o.department_override), ''), NULLIF(TRIM(p.department), '')) AS department
+           FROM directory_profiles p
+           LEFT JOIN directory_overlay o ON o.aad_id = p.aad_id
+          WHERE p.account_enabled = 1 AND TRIM(p.display_name) != ''
+            AND NOT EXISTS (SELECT 1 FROM directory_ignored i WHERE i.aad_id = p.aad_id)
+          ORDER BY p.display_name, p.aad_id`
+      ).all<CalendarPerson>(),
     ]);
-    const shifts = allShifts.filter((s) => isoWithinRange(s.startDateTime, range));
-    const timeOff = allTimeOff.filter((t) => isoWithinRange(t.startDateTime, range));
-    const ids = [...new Set([...shifts.map((s) => s.userId), ...timeOff.map((t) => t.userId)])].filter(
-      (id): id is string => Boolean(id)
-    );
-    const resolved = await Promise.all(
-      ids.map(async (id) => [id, await userDisplayName(env, id).catch(() => undefined)] as const)
-    );
-    const names = Object.fromEntries(resolved.filter((entry): entry is [string, string] => Boolean(entry[1])));
+    const people = roster.results;
+    const byId = new Map(people.map((person) => [person.id, person]));
+    const matches = (item: { userId?: string }) =>
+      (!employee || item.userId === employee) &&
+      (!department || (item.userId !== undefined && byId.get(item.userId)?.department === department));
     return {
-      teamId,
-      graphOk,
-      shiftsByDay: groupByDay(shifts, (s) => s.startDateTime),
-      timeOffByDay: groupByDay(timeOff, (t) => t.startDateTime),
-      names,
-      reasons,
+      teamId, graphOk, people, reasons,
+      names: Object.fromEntries(people.map((person) => [person.id, person.displayName])),
+      shiftsByDay: groupPublishedByDay(shifts.filter(matches), range, (s) => s.sharedShift),
+      timeOffByDay: groupPublishedByDay(timeOff.filter(matches), range, (t) => t.sharedTimeOff),
+      todayOff: buildDailySummary(timeOff, new Map(people.map((person) => [person.id, person.displayName])), formatDateParam(today)),
       loadError: undefined,
     };
-  } catch (err) {
-    return { ...empty, loadError: err instanceof Error ? err.message : "Schedule read failed" };
+  } catch {
+    return { ...empty, loadError: "The live records could not be read. Try refreshing the schedule." };
   }
-}
-
-async function loadManagementLog(env: Env, viewer: UserRecord) {
-  const rows = (
-    await env.DB.prepare(
-      `SELECT t.requested_by, t.start_date, t.end_date, t.status, u.display_name, u.lead_email
-         FROM time_off_requests t
-         LEFT JOIN users u ON lower(u.email) = lower(t.requested_by)
-        WHERE t.status = 'approved'`
-    ).all<{
-      requested_by: string;
-      start_date: string;
-      end_date: string;
-      status: string;
-      display_name: string | null;
-      lead_email: string | null;
-    }>()
-  ).results;
-  const totals = approvedDaysByPerson(rows);
-  const byEmail = new Map(rows.map((r) => [r.requested_by.toLowerCase(), r]));
-  return [...totals.entries()]
-    .filter(([email]) => {
-      const row = byEmail.get(email);
-      return canViewPersonRecord(viewer, email, row?.lead_email ?? undefined);
-    })
-    .map(([email, days]) => ({ email, displayName: byEmail.get(email)?.display_name ?? null, days }))
-    .sort((a, b) => b.days - a.days);
 }
 
 interface TeamOptionsResult {
@@ -500,29 +489,34 @@ async function renderSchedulePage(
   user: UserRecord,
   identity: Identity,
   url: URL,
-  actionError?: string
+  actionError?: string,
+  showRuleEditor = false
 ): Promise<Response> {
   const view: CalendarView = url.searchParams.get("view") === "month" ? "month" : "week";
-  const date = parseDateParam(url.searchParams.get("date"), new Date());
+  const today = calendarDate(localDate(new Date()))!;
+  const date = parseDateParam(url.searchParams.get("date"), today);
+  const employee = url.searchParams.get("employee") ?? "";
+  const department = url.searchParams.get("department") ?? "";
   const range = rangeFor(view, date);
   const days = daysInRange(range);
 
-  const calendar = await loadCalendarData(env, range);
+  const calendar = await loadCalendarData(env, range, today, employee, department);
   const myRequests = (
     await env.DB.prepare(
-      `SELECT * FROM time_off_requests WHERE lower(requested_by) = ?1 ORDER BY start_date DESC LIMIT 50`
+      `SELECT id, graph_request_id, requested_by, start_date, end_date, status, filed_at, last_synced_at
+         FROM time_off_requests WHERE lower(requested_by) = ?1 ORDER BY start_date DESC LIMIT 50`
     )
       .bind(user.email.toLowerCase())
       .all<TimeOffRow>()
   ).results;
   const canAdmin = can(user, "admin_users");
-  const management = await loadManagementLog(env, user);
   const teamOptions = canAdmin ? await loadTeamOptions(env) : { options: [], source: "none" as const };
   const patterns = canAdmin ? await loadPatternContext(env) : undefined;
 
   return html(
     <SchedulePage
       user={user}
+      showRuleEditor={showRuleEditor}
       {...(identity.aadId ? { aadId: identity.aadId } : {})}
       configured={Boolean(calendar.teamId)}
       graphOk={calendar.graphOk}
@@ -535,7 +529,11 @@ async function renderSchedulePage(
       {...(calendar.loadError ? { loadError: calendar.loadError } : {})}
       reasons={calendar.reasons}
       myRequests={myRequests}
-      management={management}
+      people={calendar.people}
+      employee={employee}
+      department={department}
+      today={today}
+      todayOff={calendar.todayOff}
       canAdmin={canAdmin}
       showPatterns={canAdmin}
       {...(patterns ? { patterns } : {})}
@@ -568,7 +566,7 @@ async function fileTimeOff(env: Env, user: UserRecord, identity: Identity, form:
   }
   const startDate = String(form.get("startDate") ?? "");
   const endDate = String(form.get("endDate") ?? "");
-  if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate) || endDate < startDate) {
+  if (!calendarDate(startDate) || !calendarDate(endDate) || endDate < startDate) {
     return await renderSchedulePage(
       env,
       user,
@@ -577,7 +575,6 @@ async function fileTimeOff(env: Env, user: UserRecord, identity: Identity, form:
       "Enter a valid start and end date, with the end on or after the start."
     );
   }
-  const reason = String(form.get("reason") ?? "").trim().slice(0, 500) || undefined;
   const timeOffReasonId = String(form.get("timeOffReasonId") ?? "").trim() || undefined;
 
   const id = crypto.randomUUID();
@@ -598,8 +595,8 @@ async function fileTimeOff(env: Env, user: UserRecord, identity: Identity, form:
         user.email
       );
       graphId = created.graphId;
-    } catch (err) {
-      filingError = err instanceof Error ? err.message : "filing in Shifts failed";
+    } catch {
+      filingError = "Graph could not confirm filing.";
     }
   }
 
@@ -608,16 +605,16 @@ async function fileTimeOff(env: Env, user: UserRecord, identity: Identity, form:
   // absorb). A row with no graph_request_id renders as "not filed in Shifts"
   // so nobody mistakes it for something a manager has actually seen.
   await env.DB.prepare(
-    `INSERT INTO time_off_requests (id, graph_request_id, requested_by, reason, start_date, end_date)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6)`
+    `INSERT INTO time_off_requests (id, graph_request_id, requested_by, start_date, end_date)
+     VALUES (?1, ?2, ?3, ?4, ?5)`
   )
-    .bind(id, graphId ?? null, user.email, reason ?? null, startDate, endDate)
+    .bind(id, graphId ?? null, user.email, startDate, endDate)
     .run();
   await appendAudit(env.DB, {
     actor: user.email,
     action: "time_off_requested",
     subject: id,
-    detail: `${startDate} – ${endDate}${reason ? `: ${reason}` : ""}${filingError ? ` (Shifts filing failed: ${filingError})` : ""}`,
+    detail: `${startDate} – ${endDate}${filingError ? " (Shifts filing failed)" : ""}`,
   });
 
   if (filingError) {
@@ -626,17 +623,17 @@ async function fileTimeOff(env: Env, user: UserRecord, identity: Identity, form:
       user,
       identity,
       new URL("https://arcadia.s-fx.com/agency/schedule"),
-      `Recorded, but filing in Shifts failed: ${filingError}. Tell your manager directly for now.`
+      "Arcadia recorded a receipt. Check Teams Shifts or contact your manager before submitting again."
     );
   }
   return backToSchedule("myrequests");
 }
 
 /** Refresh the status of the signed-in person's own pending requests from Shifts. */
-async function syncSelf(env: Env, user: UserRecord): Promise<Response> {
+async function syncSelf(env: Env, user: UserRecord, identity: Identity): Promise<Response> {
   requireCapability(user, "view_board");
   const teamId = await scheduleTeamId(env);
-  if (!teamId || !graphAvailable(env)) return backToSchedule("myrequests");
+  if (!identity.aadId || !teamId || !graphAvailable(env)) return backToSchedule("myrequests");
 
   // Status only moves on an unambiguous 'approved'/'declined' from Graph —
   // anything else stays 'pending' rather than guessing (never invent).
@@ -649,9 +646,10 @@ async function syncSelf(env: Env, user: UserRecord): Promise<Response> {
       .all<{ id: string; graph_request_id: string }>()
   ).results;
   if (mine.length > 0) {
-    const graphRequests = await listTimeOffRequests(env, teamId);
+    const graphRequests = (await listTimeOffRequests(env, teamId)).filter((r) => r.senderUserId === identity.aadId);
+    const byId = new Map(graphRequests.map((r) => [r.id, r]));
     for (const row of mine) {
-      const match = graphRequests.find((r) => r.id === row.graph_request_id);
+      const match = byId.get(row.graph_request_id);
       const state = match?.state?.toLowerCase();
       if (state === "approved" || state === "declined") {
         await env.DB.prepare(
@@ -702,16 +700,17 @@ export async function handleScheduleRoutes(
   if (path !== "/agency/schedule" && !path.startsWith("/agency/schedule/")) return undefined;
 
   try {
-    // The calendar is work-level (who's scheduled, who's off), not a person
-    // record, so every role reads it. The management time-off total is the
-    // one part gated per row by canViewPersonRecord.
+    // Every active role can read the published schedule.
     requireCapability(user, "view_board");
+
+    const rulesResponse = await handleRuleEditor(request, env, user);
+    if (rulesResponse) return rulesResponse;
 
     const patternResponse = await handlePatternRoutes(request, env, user);
     if (patternResponse) return patternResponse;
 
     if (request.method === "GET" && path === "/agency/schedule") {
-      return await renderSchedulePage(env, user, identity, url);
+      return await renderSchedulePage(env, user, identity, url, undefined, canOpenRuleEditor(request, env, user));
     }
 
     if (!POST_PATHS.has(path)) return new Response("not found", { status: 404 });
@@ -724,7 +723,7 @@ export async function handleScheduleRoutes(
       case "/agency/schedule/request-time-off":
         return await fileTimeOff(env, user, identity, form);
       case "/agency/schedule/sync":
-        return await syncSelf(env, user);
+        return await syncSelf(env, user, identity);
       default:
         return await setScheduleTeam(env, user, form);
     }
